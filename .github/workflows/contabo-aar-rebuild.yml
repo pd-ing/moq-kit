@@ -1,0 +1,139 @@
+name: Rebuild moq-kit AAR
+
+on:
+  push:
+    branches:
+      - contabo/aar-rebuild
+
+permissions:
+  contents: read
+
+jobs:
+  rebuild:
+    if: github.repository == 'pd-ing/moq-kit' && github.ref == 'refs/heads/contabo/aar-rebuild'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out workflow controls
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          path: control
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out audited source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: cf7c32986356f2fe3291a583bbf06542eda71e82
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify pinned source
+        run: |
+          set -u
+          source_commit="$(git -C source rev-parse --verify HEAD)"
+          source_tree="$(git -C source rev-parse --verify 'HEAD^{tree}')"
+          if [[ "$source_commit" != cf7c32986356f2fe3291a583bbf06542eda71e82 ||
+                "$source_tree" != a509b44ed9990c0e5aacaece4aef8b0cabbe8d7e ]]; then
+            echo "::error::Unexpected source commit or tree"
+            exit 1
+          fi
+          artifact_dir="$RUNNER_TEMP/moqkit-aar-rebuild"
+          mkdir -- "$artifact_dir"
+          printf 'Source commit: %s\nSource tree: %s\nRunner image version: %s\n' \
+            "$source_commit" "$source_tree" "${ImageVersion:?Missing runner image version}" \
+            > "$artifact_dir/build-inputs.txt"
+
+      - name: Install checksum-verified Temurin JDK
+        run: |
+          set -u
+          jdk_archive="$RUNNER_TEMP/moqkit-temurin21.tar.gz"
+          jdk_home="$(mktemp -d "$RUNNER_TEMP/moqkit-temurin21.XXXXXX")"
+          jdk_sha256=d7f5d5cf865a2902b70ff549b97586a7d3f234e016f041ab447ea740c7d66d1c
+          curl --disable --fail --silent --show-error --location \
+            --proto '=https' --proto-redir '=https' --output "$jdk_archive" \
+            'https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13_9.tar.gz'
+          printf '%s  %s\n' "$jdk_sha256" "$jdk_archive" | sha256sum --check --strict
+          tar --extract --gzip --file "$jdk_archive" --directory "$jdk_home" \
+            --strip-components=1 --no-same-owner --no-same-permissions
+          test -x "$jdk_home/bin/java"
+          printf 'JAVA_HOME=%s\n' "$jdk_home" >> "$GITHUB_ENV"
+          printf '%s\n' "$jdk_home/bin" >> "$GITHUB_PATH"
+          printf 'JDK archive SHA-256: %s\n' "$jdk_sha256" \
+            >> "$RUNNER_TEMP/moqkit-aar-rebuild/build-inputs.txt"
+
+      - name: Assemble release AAR and record build inputs
+        working-directory: source/android/moqkit
+        run: |
+          set -u
+          GRADLE_USER_HOME="$(mktemp -d "$RUNNER_TEMP/moqkit-gradle.XXXXXX")"
+          export GRADLE_USER_HOME
+          # Daemon JVM selection reads these properties before the build starts.
+          cat > "$GRADLE_USER_HOME/gradle.properties" <<EOF
+          org.gradle.java.installations.auto-download=false
+          org.gradle.java.installations.auto-detect=false
+          org.gradle.java.installations.paths=$JAVA_HOME
+          EOF
+          wrapper_sha256="$(sed -n 's/^distributionSha256Sum=//p' gradle/wrapper/gradle-wrapper.properties)"
+          if [[ ! "$wrapper_sha256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Missing or invalid Gradle distribution SHA-256"
+            exit 1
+          fi
+
+          artifact_dir="$RUNNER_TEMP/moqkit-aar-rebuild"
+          inputs="$artifact_dir/build-inputs.txt"
+          sdk_root="${ANDROID_HOME:?Missing Android SDK path}"
+          sdkmanager="$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          {
+            printf 'Gradle distribution SHA-256: %s\n\njava -version\n' "$wrapper_sha256"
+            "$JAVA_HOME/bin/java" -version
+            printf '\n./gradlew --version\n'
+            ./gradlew --version
+            printf '\nInstalled Android SDK packages before build\n'
+            "$sdkmanager" --list_installed --sdk_root="$sdk_root"
+          } >> "$inputs" 2>&1
+          ./gradlew --no-daemon --write-verification-metadata sha256 :moqkit:assembleRelease
+          {
+            printf '\nInstalled Android SDK packages after build\n'
+            "$sdkmanager" --list_installed --sdk_root="$sdk_root"
+          } >> "$inputs" 2>&1
+
+          cp -- moqkit/build/outputs/aar/moqkit-release.aar "$artifact_dir/"
+          cp -- gradle/verification-metadata.xml "$artifact_dir/"
+
+      - name: List AAR entries and validate build records
+        run: |
+          set -u
+          artifact_dir="$RUNNER_TEMP/moqkit-aar-rebuild"
+          python3 -I - "$artifact_dir/moqkit-release.aar" "$artifact_dir/entries.tsv" <<'PY'
+          import sys
+          from pathlib import Path
+          from runpy import run_path
+
+          write_listing = run_path("control/contabo/compare-aar.py")["write_listing"]
+          write_listing(Path(sys.argv[1]), Path(sys.argv[2]))
+          PY
+          for file in moqkit-release.aar entries.tsv verification-metadata.xml build-inputs.txt; do
+            if [[ ! -f "$artifact_dir/$file" || ! -s "$artifact_dir/$file" || -L "$artifact_dir/$file" ]]; then
+              echo "::error::Expected a regular, nonempty artifact file: $file"
+              exit 1
+            fi
+          done
+
+      - name: Upload AAR and build records
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: moqkit-aar-rebuild
+          path: |
+            ${{ runner.temp }}/moqkit-aar-rebuild/moqkit-release.aar
+            ${{ runner.temp }}/moqkit-aar-rebuild/entries.tsv
+            ${{ runner.temp }}/moqkit-aar-rebuild/verification-metadata.xml
+            ${{ runner.temp }}/moqkit-aar-rebuild/build-inputs.txt
+          if-no-files-found: error
+          retention-days: 14
